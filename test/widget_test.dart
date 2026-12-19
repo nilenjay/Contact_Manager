@@ -1,30 +1,56 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:contact_manager/main.dart';
+import 'package:contact_manager/app.dart';
+import 'package:contact_manager/core/router/app_router.dart';
+import 'package:contact_manager/core/theme/app_colors.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets('renders the contacts placeholder screen', (tester) async {
+    final router = createRouter();
+    addTearDown(router.dispose);
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    await tester.pumpWidget(App(router: router));
+    await tester.pumpAndSettle();
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
+    expect(find.text('Contacts'), findsOneWidget);
+    expect(find.text('Your contacts'), findsOneWidget);
+    expect(find.text('No contacts yet'), findsOneWidget);
+  });
 
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+  testWidgets('uses the light theme palette', (tester) async {
+    final router = createRouter();
+    addTearDown(router.dispose);
+
+    await tester.pumpWidget(App(router: router));
+    await tester.pumpAndSettle();
+
+    final context = tester.element(find.byType(Scaffold));
+    final theme = Theme.of(context);
+
+    expect(theme.brightness, Brightness.light);
+    expect(theme.scaffoldBackgroundColor, AppColors.background);
+    expect(theme.colorScheme.primary, AppColors.primary);
+    expect(theme.colorScheme.surface, AppColors.surface);
+  });
+
+  testWidgets('lays out without overflow on narrow and wide screens', (
+    tester,
+  ) async {
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.devicePixelRatio = 1;
+
+    for (final size in const [Size(390, 844), Size(1440, 900)]) {
+      tester.view.physicalSize = size;
+      final router = createRouter();
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(App(router: router));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.text('No contacts yet'), findsOneWidget);
+    }
   });
 }
