@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:contact_manager/core/database/app_database.dart';
 import 'package:contact_manager/features/contacts/data/datasources/local/contacts_local_data_source.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
+import 'package:contact_manager/features/sync/domain/entities/sync_operation.dart';
 
 Contact buildContact({
   required String id,
@@ -190,6 +191,271 @@ void main() {
     expect(contact.remoteId, 1);
     expect(contact.firstName, 'Updated');
   });
+
+  test(
+    'remote refresh preserves a locally edited contact with a pending update',
+    () async {
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Remote',
+          lastName: 'Original',
+          email: 'remote@example.com',
+        ),
+      ]);
+      await dataSource.updateContact(
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Local',
+          lastName: 'Edited',
+          email: 'local@example.com',
+        ),
+      );
+      final queued = (await database.syncQueueDao.getOperationsForContact(
+        'remote_1',
+      )).single;
+
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Remote',
+          lastName: 'Refreshed',
+          email: 'refreshed@example.com',
+        ),
+      ]);
+
+      final contact = await dataSource.getContactById('remote_1');
+      expect(contact, isNotNull);
+      expect(contact!.firstName, 'Local');
+      expect(contact.lastName, 'Edited');
+      expect(contact.email, 'local@example.com');
+
+      final afterRefresh = await database.syncQueueDao.getOperationsForContact(
+        'remote_1',
+      );
+      expect(afterRefresh, hasLength(1));
+      expect(afterRefresh.single.id, queued.id);
+      expect(afterRefresh.single.status, SyncOperationStatus.pending.name);
+      expect(afterRefresh.single.payload, queued.payload);
+      expect(afterRefresh.single.updatedAt, queued.updatedAt);
+    },
+  );
+
+  test(
+    'remote refresh preserves a locally edited contact with a failed update',
+    () async {
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Remote',
+          lastName: 'Original',
+        ),
+      ]);
+      await dataSource.updateContact(
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Local',
+          lastName: 'Edited',
+        ),
+      );
+      final queued = (await database.syncQueueDao.getOperationsForContact(
+        'remote_1',
+      )).single;
+      final failedAt = DateTime(2026, 2, 1, 12);
+      final nextRetryAt = failedAt.add(const Duration(seconds: 30));
+      await database.syncQueueDao.updateOperationRetryMetadata(
+        queued.id,
+        status: SyncOperationStatus.failed,
+        attempts: 2,
+        nextRetryAt: nextRetryAt,
+        lastError: 'Server unavailable.',
+        updatedAt: failedAt,
+      );
+
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Remote',
+          lastName: 'Overwritten',
+        ),
+      ]);
+
+      final contact = await dataSource.getContactById('remote_1');
+      expect(contact, isNotNull);
+      expect(contact!.firstName, 'Local');
+      expect(contact.lastName, 'Edited');
+
+      final afterRefresh = await database.syncQueueDao.getOperationById(
+        queued.id,
+      );
+      expect(afterRefresh, isNotNull);
+      expect(afterRefresh!.status, SyncOperationStatus.failed.name);
+      expect(afterRefresh.attempts, 2);
+      expect(afterRefresh.nextRetryAt, nextRetryAt);
+      expect(afterRefresh.lastError, 'Server unavailable.');
+      expect(afterRefresh.payload, queued.payload);
+    },
+  );
+
+  test(
+    'remote refresh preserves a locally created contact and its create queue',
+    () async {
+      await dataSource.createContact(
+        buildContact(
+          id: 'local-1',
+          firstName: 'Local',
+          lastName: 'Created',
+          isLocallyCreated: true,
+        ),
+      );
+      final queued = (await database.syncQueueDao.getOperationsForContact(
+        'local-1',
+      )).single;
+
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_2',
+          remoteId: 2,
+          firstName: 'Remote',
+          lastName: 'Contact',
+        ),
+      ]);
+
+      final local = await dataSource.getContactById('local-1');
+      expect(local, isNotNull);
+      expect(local!.firstName, 'Local');
+      expect(local.lastName, 'Created');
+      expect(local.isLocallyCreated, isTrue);
+      expect(local.remoteId, isNull);
+
+      final afterRefresh = await database.syncQueueDao.getOperationById(
+        queued.id,
+      );
+      expect(afterRefresh, isNotNull);
+      expect(afterRefresh!.operationType, SyncOperationType.create.name);
+      expect(afterRefresh.payload, queued.payload);
+    },
+  );
+
+  test(
+    'remote refresh updates contacts without outstanding sync changes',
+    () async {
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Ada',
+          lastName: 'Lovelace',
+          email: 'ada@example.com',
+        ),
+      ]);
+
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Augusta',
+          lastName: 'King',
+          email: 'augusta@example.com',
+        ),
+      ]);
+
+      final contact = await dataSource.getContactById('remote_1');
+      expect(contact, isNotNull);
+      expect(contact!.firstName, 'Augusta');
+      expect(contact.lastName, 'King');
+      expect(contact.email, 'augusta@example.com');
+      expect(
+        await database.syncQueueDao.getOperationsForContact('remote_1'),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'remote refresh persists other contacts in the same page normally',
+    () async {
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Ada',
+          lastName: 'Lovelace',
+        ),
+        buildContact(
+          id: 'remote_2',
+          remoteId: 2,
+          firstName: 'Grace',
+          lastName: 'Hopper',
+        ),
+      ]);
+      await dataSource.updateContact(
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Ada',
+          lastName: 'Local Edit',
+        ),
+      );
+      final protectedQueue =
+          (await database.syncQueueDao.getOperationsForContact(
+            'remote_1',
+          )).single;
+
+      await dataSource.saveContacts([
+        buildContact(
+          id: 'remote_1',
+          remoteId: 1,
+          firstName: 'Ada',
+          lastName: 'Remote Overwrite',
+        ),
+        buildContact(
+          id: 'remote_2',
+          remoteId: 2,
+          firstName: 'Grace',
+          lastName: 'Hopper Updated',
+        ),
+        buildContact(
+          id: 'remote_3',
+          remoteId: 3,
+          firstName: 'Alan',
+          lastName: 'Turing',
+        ),
+      ]);
+
+      final protectedContact = await dataSource.getContactById('remote_1');
+      expect(protectedContact, isNotNull);
+      expect(protectedContact!.lastName, 'Local Edit');
+
+      final updatedContact = await dataSource.getContactById('remote_2');
+      expect(updatedContact, isNotNull);
+      expect(updatedContact!.lastName, 'Hopper Updated');
+
+      final insertedContact = await dataSource.getContactById('remote_3');
+      expect(insertedContact, isNotNull);
+      expect(insertedContact!.lastName, 'Turing');
+
+      final retainedQueue = await database.syncQueueDao.getOperationById(
+        protectedQueue.id,
+      );
+      expect(retainedQueue, isNotNull);
+      expect(retainedQueue!.payload, protectedQueue.payload);
+      expect(
+        await database.syncQueueDao.getOperationsForContact('remote_2'),
+        isEmpty,
+      );
+      expect(
+        await database.syncQueueDao.getOperationsForContact('remote_3'),
+        isEmpty,
+      );
+    },
+  );
 
   group('searchContacts', () {
     test('maps matching rows into domain Contact entities', () async {

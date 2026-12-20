@@ -7,18 +7,24 @@ import 'package:contact_manager/features/contacts/data/datasources/remote/contac
 import 'package:contact_manager/features/contacts/data/models/contact_page_model.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact_page.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_retry_handler.dart';
 
 class ContactsRepositoryImpl implements ContactsRepository {
   ContactsRepositoryImpl(
     this._remoteDataSource,
     this._localDataSource, {
     Uuid? uuid,
+    this.syncRetryHandler,
+    this.onLocalMutation,
   }) : _uuid = uuid ?? const Uuid();
 
   final ContactsRemoteDataSource _remoteDataSource;
   final ContactsLocalDataSource _localDataSource;
   final Uuid _uuid;
+  final SyncRetryHandler? syncRetryHandler;
+  final void Function()? onLocalMutation;
 
   @override
   Future<ContactPage> fetchContacts({int limit = 20, int skip = 0}) async {
@@ -85,7 +91,7 @@ class ContactsRepositoryImpl implements ContactsRepository {
     String lastName = '',
     required String email,
     required String phone,
-  }) {
+  }) async {
     final now = DateTime.now();
     final contact = Contact(
       id: _uuid.v4(),
@@ -99,15 +105,17 @@ class ContactsRepositoryImpl implements ContactsRepository {
       updatedAt: now,
     );
 
-    return _runLocal(
+    final created = await _runLocal(
       () => _localDataSource.createContact(contact),
       message: 'Contact could not be saved locally.',
     );
+    onLocalMutation?.call();
+    return created;
   }
 
   @override
-  Future<Contact> updateContact(Contact contact) {
-    return _runLocal(() async {
+  Future<Contact> updateContact(Contact contact) async {
+    final updated = await _runLocal(() async {
       final existing = await _localDataSource.getContactById(contact.id);
       if (existing == null) {
         throw const CacheFailure(
@@ -134,14 +142,20 @@ class ContactsRepositoryImpl implements ContactsRepository {
       }
       return saved;
     }, message: 'Contact could not be updated locally.');
+    onLocalMutation?.call();
+    return updated;
   }
 
   @override
-  Future<bool> deleteContact(String id) {
-    return _runLocal(
+  Future<bool> deleteContact(String id) async {
+    final deleted = await _runLocal(
       () => _localDataSource.deleteContact(id),
       message: 'Contact could not be deleted from local storage.',
     );
+    if (deleted) {
+      onLocalMutation?.call();
+    }
+    return deleted;
   }
 
   @override
@@ -163,6 +177,78 @@ class ContactsRepositoryImpl implements ContactsRepository {
       _localDataSource.countContacts,
       message: 'Contacts could not be loaded from local storage.',
     );
+  }
+
+  @override
+  Stream<Map<String, ContactSyncStatus>> watchSyncStatuses() {
+    try {
+      return _localDataSource.watchSyncStatuses().handleError((
+        Object error,
+        StackTrace stackTrace,
+      ) {
+        if (error is Exception) {
+          Error.throwWithStackTrace(
+            CacheFailure(
+              'Sync status could not be loaded from local storage.',
+              error,
+            ),
+            stackTrace,
+          );
+        }
+        Error.throwWithStackTrace(error, stackTrace);
+      });
+    } on Exception catch (error, stackTrace) {
+      return Stream<Map<String, ContactSyncStatus>>.error(
+        CacheFailure(
+          'Sync status could not be loaded from local storage.',
+          error,
+        ),
+        stackTrace,
+      );
+    }
+  }
+
+  @override
+  Stream<ContactSyncStatus> watchContactSyncStatus(String contactId) {
+    try {
+      return _localDataSource.watchContactSyncStatus(contactId).handleError((
+        Object error,
+        StackTrace stackTrace,
+      ) {
+        if (error is Exception) {
+          Error.throwWithStackTrace(
+            CacheFailure(
+              'Sync status could not be loaded from local storage.',
+              error,
+            ),
+            stackTrace,
+          );
+        }
+        Error.throwWithStackTrace(error, stackTrace);
+      });
+    } on Exception catch (error, stackTrace) {
+      return Stream<ContactSyncStatus>.error(
+        CacheFailure(
+          'Sync status could not be loaded from local storage.',
+          error,
+        ),
+        stackTrace,
+      );
+    }
+  }
+
+  @override
+  Future<SyncRetryOutcome> retrySyncForContact(String contactId) async {
+    final handler = syncRetryHandler;
+    if (handler == null) return SyncRetryOutcome.unavailable;
+
+    try {
+      return await handler.retryContact(contactId);
+    } on Failure {
+      return SyncRetryOutcome.unavailable;
+    } on Exception {
+      return SyncRetryOutcome.unavailable;
+    }
   }
 
   Future<T> _runLocal<T>(

@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import 'package:contact_manager/core/database/app_database.dart';
 import 'package:contact_manager/features/contacts/data/datasources/local/contacts_dao.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/sync/data/mappers/sync_operation_mapper.dart';
 import 'package:contact_manager/features/sync/data/mappers/sync_payload_mapper.dart';
 import 'package:contact_manager/features/sync/domain/entities/sync_operation.dart';
@@ -30,11 +31,16 @@ class ContactsLocalDataSource {
   final Uuid _uuid;
 
   Future<void> saveContacts(List<Contact> contacts) {
-    return _database.transaction(
-      () => _database.contactsDao.upsertContacts(
+    if (contacts.isEmpty) return Future<void>.value();
+
+    return _database.transaction(() async {
+      final protectedContactIds = await _database.syncQueueDao
+          .getContactIdsWithOutstandingOperations();
+      await _database.contactsDao.upsertContacts(
         contacts.map(_toCompanion).toList(),
-      ),
-    );
+        protectedContactIds: protectedContactIds,
+      );
+    });
   }
 
   Future<Contact> createContact(Contact contact) {
@@ -107,6 +113,16 @@ class ContactsLocalDataSource {
     return _database.contactsDao
         .watchContacts(limit: limit, offset: offset)
         .map((rows) => rows.map(_toEntity).toList(growable: false));
+  }
+
+  Stream<Map<String, ContactSyncStatus>> watchSyncStatuses() {
+    return _database.syncQueueDao.watchAllOperations().map(_groupSyncStatuses);
+  }
+
+  Stream<ContactSyncStatus> watchContactSyncStatus(String contactId) {
+    return _database.syncQueueDao
+        .watchOperationsForContact(contactId)
+        .map(_syncStatusForRows);
   }
 
   Future<Contact?> getContactById(String id) async {
@@ -268,6 +284,52 @@ class ContactsLocalDataSource {
       createdAt: timestamp,
       updatedAt: timestamp,
     );
+  }
+
+  Map<String, ContactSyncStatus> _groupSyncStatuses(List<SyncQueueRow> rows) {
+    final grouped = <String, List<SyncQueueRow>>{};
+    for (final row in rows) {
+      grouped.putIfAbsent(row.contactId, () => []).add(row);
+    }
+
+    return Map<String, ContactSyncStatus>.unmodifiable({
+      for (final entry in grouped.entries)
+        entry.key: _syncStatusForRows(entry.value),
+    });
+  }
+
+  ContactSyncStatus _syncStatusForRows(List<SyncQueueRow> rows) {
+    if (rows.isEmpty) return const ContactSyncStatus.synced();
+
+    SyncQueueRow? failed;
+    SyncQueueRow? pending;
+    for (final row in rows) {
+      if (row.status == SyncOperationStatus.failed.name) {
+        failed ??= row;
+      } else if (row.status == SyncOperationStatus.pending.name) {
+        pending ??= row;
+      }
+    }
+
+    final primary = failed ?? pending;
+    if (primary == null) return const ContactSyncStatus.synced();
+
+    return ContactSyncStatus(
+      state: failed != null
+          ? ContactSyncState.failed
+          : ContactSyncState.pending,
+      operationType: _parseOperationType(primary.operationType),
+      attempts: primary.attempts,
+      lastError: primary.lastError,
+      nextRetryAt: primary.nextRetryAt,
+    );
+  }
+
+  SyncOperationType? _parseOperationType(String raw) {
+    for (final type in SyncOperationType.values) {
+      if (type.name == raw) return type;
+    }
+    return null;
   }
 
   Contact _toEntity(ContactRow row) {

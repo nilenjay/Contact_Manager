@@ -1,13 +1,17 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:contact_manager/core/errors/failures.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact_page.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_event.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_state.dart';
+import 'package:contact_manager/features/contacts/presentation/models/contact_sync_retry_feedback.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_retry_handler.dart';
 
 class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
   ContactsBloc(
@@ -21,6 +25,8 @@ class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
     on<ContactsSearchQueryChanged>(_onSearchQueryChanged);
     on<ContactsSearchDebounced>(_onSearchDebounced);
     on<ContactsSearchCleared>(_onSearchCleared);
+    on<ContactsSyncRetryRequested>(_onSyncRetryRequested);
+    on<ContactsSyncStatusesChanged>(_onSyncStatusesChanged);
   }
 
   static const int pageSize = 20;
@@ -47,6 +53,12 @@ class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
   int _watchGeneration = 0;
 
   Timer? _searchDebounceTimer;
+  StreamSubscription<Map<String, ContactSyncStatus>>? _syncStatusSubscription;
+  int _syncStatusGeneration = 0;
+  Map<String, ContactSyncStatus> _syncStatuses = const {};
+  Set<String> _retryingContactIds = const {};
+  ContactSyncRetryFeedback? _syncRetryFeedback;
+  int _syncRetryRevision = 0;
   String _searchQuery = '';
   int _searchGeneration = 0;
   int _searchRequestId = 0;
@@ -78,6 +90,7 @@ class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
     _firstPageFailure = null;
     _loadMoreFailure = null;
     _watchFailure = null;
+    _subscribeToSyncStatuses();
     _emit(emit);
 
     final watchFuture = _subscribeToWatch(emit);
@@ -210,6 +223,76 @@ class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
     _searchDebounceTimer = null;
     _clearSearchState();
     _emit(emit);
+  }
+
+  void _onSyncStatusesChanged(
+    ContactsSyncStatusesChanged event,
+    Emitter<ContactsState> emit,
+  ) {
+    _emit(emit);
+  }
+
+  Future<void> _onSyncRetryRequested(
+    ContactsSyncRetryRequested event,
+    Emitter<ContactsState> emit,
+  ) async {
+    final contactId = event.contactId.trim();
+    if (contactId.isEmpty || _retryingContactIds.contains(contactId)) return;
+
+    _retryingContactIds = Set<String>.unmodifiable({
+      ..._retryingContactIds,
+      contactId,
+    });
+    _emit(emit);
+
+    SyncRetryOutcome outcome;
+    try {
+      outcome = await _repository.retrySyncForContact(contactId);
+    } on Failure {
+      outcome = SyncRetryOutcome.unavailable;
+    } on Exception {
+      outcome = SyncRetryOutcome.unavailable;
+    }
+    if (isClosed) return;
+
+    _retryingContactIds = Set<String>.unmodifiable(
+      _retryingContactIds.where((id) => id != contactId),
+    );
+    _syncRetryFeedback = ContactSyncRetryFeedback(
+      contactId: contactId,
+      outcome: outcome,
+      revision: ++_syncRetryRevision,
+    );
+    _emit(emit);
+  }
+
+  void _subscribeToSyncStatuses() {
+    _syncStatusSubscription?.cancel();
+    _syncStatusSubscription = null;
+    final generation = ++_syncStatusGeneration;
+    try {
+      _syncStatusSubscription = _repository.watchSyncStatuses().listen(
+        (statuses) {
+          if (isClosed || generation != _syncStatusGeneration) return;
+          _applySyncStatuses(statuses);
+        },
+        onError: (Object _, StackTrace _) {
+          if (isClosed || generation != _syncStatusGeneration) return;
+          _applySyncStatuses(const {});
+        },
+      );
+    } on Object {
+      if (generation == _syncStatusGeneration) {
+        _applySyncStatuses(const {});
+      }
+    }
+  }
+
+  void _applySyncStatuses(Map<String, ContactSyncStatus> statuses) {
+    final next = Map<String, ContactSyncStatus>.unmodifiable(statuses);
+    if (mapEquals(_syncStatuses, next)) return;
+    _syncStatuses = next;
+    add(const ContactsSyncStatusesChanged());
   }
 
   void _clearSearchState() {
@@ -545,6 +628,9 @@ class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
         searchQuery: _searchQuery,
         isSearching: _isSearching,
         searchFailure: _searchFailure,
+        syncStatuses: _syncStatuses,
+        retryingContactIds: _retryingContactIds,
+        syncRetryFeedback: _syncRetryFeedback,
       );
     }
 
@@ -569,14 +655,20 @@ class ContactsBloc extends Bloc<ContactsEvent, ContactsState> {
       isLoadingMore: _loadMoreInProgress,
       refreshFailure: _firstPageFailure ?? _watchFailure,
       loadMoreFailure: _loadMoreFailure,
+      syncStatuses: _syncStatuses,
+      retryingContactIds: _retryingContactIds,
+      syncRetryFeedback: _syncRetryFeedback,
     );
   }
 
   @override
-  Future<void> close() {
+  Future<void> close() async {
     _searchDebounceTimer?.cancel();
     _searchDebounceTimer = null;
-    return super.close();
+    _syncStatusGeneration++;
+    await _syncStatusSubscription?.cancel();
+    _syncStatusSubscription = null;
+    await super.close();
   }
 }
 

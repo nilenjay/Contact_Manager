@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:contact_manager/core/errors/failures.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact_page.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_retry_handler.dart';
 
 class FakeContactsRepository implements ContactsRepository {
   FakeContactsRepository({
@@ -18,6 +20,9 @@ class FakeContactsRepository implements ContactsRepository {
   final List<Contact> _remoteContacts;
   final StreamController<List<Contact>> _controller =
       StreamController<List<Contact>>.broadcast();
+  final StreamController<Map<String, ContactSyncStatus>> _syncStatusController =
+      StreamController<Map<String, ContactSyncStatus>>.broadcast();
+  Map<String, ContactSyncStatus> _syncStatuses = const {};
 
   int failFetchCount;
   Failure failure;
@@ -38,6 +43,11 @@ class FakeContactsRepository implements ContactsRepository {
   final List<({String? query, int limit, int offset})> searchCalls = [];
   final List<String> getByIdCalls = [];
   final List<String> deleteCalls = [];
+  final List<String> retrySyncCalls = [];
+  SyncRetryOutcome retrySyncOutcome = SyncRetryOutcome.retried;
+  ContactSyncStatus? retryResultStatus;
+  Completer<void>? retrySyncGate;
+  bool throwOnRetrySync = false;
 
   List<Contact> get contacts => List<Contact>.unmodifiable(_contacts);
 
@@ -218,6 +228,60 @@ class FakeContactsRepository implements ContactsRepository {
   @override
   Future<int> getContactCount() async => _contacts.length;
 
+  @override
+  Stream<Map<String, ContactSyncStatus>> watchSyncStatuses() async* {
+    yield Map<String, ContactSyncStatus>.unmodifiable(_syncStatuses);
+    yield* _syncStatusController.stream;
+  }
+
+  @override
+  Stream<ContactSyncStatus> watchContactSyncStatus(String contactId) async* {
+    ContactSyncStatus current() =>
+        _syncStatuses[contactId] ?? const ContactSyncStatus.synced();
+
+    yield current();
+    await for (final statuses in _syncStatusController.stream) {
+      yield statuses[contactId] ?? const ContactSyncStatus.synced();
+    }
+  }
+
+  @override
+  Future<SyncRetryOutcome> retrySyncForContact(String contactId) async {
+    retrySyncCalls.add(contactId);
+    if (retrySyncGate != null) {
+      await retrySyncGate!.future;
+    }
+    if (throwOnRetrySync) {
+      throw const CacheFailure('Sync retry failed.');
+    }
+    if (retrySyncOutcome == SyncRetryOutcome.retried) {
+      setContactSyncStatus(
+        contactId,
+        retryResultStatus ?? const ContactSyncStatus.synced(),
+      );
+    }
+    return retrySyncOutcome;
+  }
+
+  void setSyncStatuses(Map<String, ContactSyncStatus> statuses) {
+    _syncStatuses = Map<String, ContactSyncStatus>.of(statuses);
+    if (!_syncStatusController.isClosed) {
+      _syncStatusController.add(
+        Map<String, ContactSyncStatus>.unmodifiable(_syncStatuses),
+      );
+    }
+  }
+
+  void setContactSyncStatus(String contactId, ContactSyncStatus status) {
+    final next = Map<String, ContactSyncStatus>.of(_syncStatuses);
+    if (status.isSynced) {
+      next.remove(contactId);
+    } else {
+      next[contactId] = status;
+    }
+    setSyncStatuses(next);
+  }
+
   void _persist(List<Contact> fetchedContacts) {
     var changed = false;
 
@@ -237,5 +301,8 @@ class FakeContactsRepository implements ContactsRepository {
     }
   }
 
-  Future<void> dispose() => _controller.close();
+  Future<void> dispose() async {
+    await _controller.close();
+    await _syncStatusController.close();
+  }
 }

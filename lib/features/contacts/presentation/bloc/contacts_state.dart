@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 
 import 'package:contact_manager/core/errors/failures.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
+import 'package:contact_manager/features/contacts/presentation/models/contact_sync_retry_feedback.dart';
 
 @immutable
 sealed class ContactsState {
@@ -9,6 +11,7 @@ sealed class ContactsState {
 
   String get searchQuery => '';
   bool get isSearchActive => searchQuery.isNotEmpty;
+  ContactSyncRetryFeedback? get syncRetryFeedback => null;
 }
 
 final class ContactsInitial extends ContactsState {
@@ -45,6 +48,9 @@ final class ContactsLoaded extends ContactsState {
     this.searchQuery = '',
     this.isSearching = false,
     this.searchFailure,
+    this.syncStatuses = const {},
+    this.retryingContactIds = const {},
+    this.syncRetryFeedback,
   });
 
   final List<Contact> contacts;
@@ -57,6 +63,10 @@ final class ContactsLoaded extends ContactsState {
   final String searchQuery;
   final bool isSearching;
   final Failure? searchFailure;
+  final Map<String, ContactSyncStatus> syncStatuses;
+  final Set<String> retryingContactIds;
+  @override
+  final ContactSyncRetryFeedback? syncRetryFeedback;
 }
 
 final class ContactsInitialError extends ContactsState {

@@ -8,10 +8,12 @@ import 'package:contact_manager/core/theme/app_colors.dart';
 import 'package:contact_manager/core/theme/app_spacing.dart';
 import 'package:contact_manager/core/widgets/app_empty_state.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
 import 'package:contact_manager/features/contacts/presentation/cubit/contact_detail_cubit.dart';
 import 'package:contact_manager/features/contacts/presentation/cubit/contact_detail_state.dart';
 import 'package:contact_manager/features/contacts/presentation/widgets/contact_avatar.dart';
+import 'package:contact_manager/features/contacts/presentation/widgets/contact_sync_indicator.dart';
 
 class ContactDetailPage extends StatelessWidget {
   const ContactDetailPage({
@@ -44,6 +46,7 @@ class _ContactDetailView extends StatefulWidget {
 
 class _ContactDetailViewState extends State<_ContactDetailView> {
   bool _isDeleteDialogOpen = false;
+  int _lastSyncFeedbackRevision = 0;
 
   Future<void> _openEdit(BuildContext context, Contact contact) async {
     final saved = await context.push<bool>(
@@ -87,8 +90,26 @@ class _ContactDetailViewState extends State<_ContactDetailView> {
   Widget build(BuildContext context) {
     return BlocConsumer<ContactDetailCubit, ContactDetailState>(
       listener: (context, state) {
-        if (state is ContactDetailDeleted && !_isDeleteDialogOpen) {
-          _navigateBackToContacts(context);
+        if (state is ContactDetailDeleted) {
+          if (!_isDeleteDialogOpen) {
+            _navigateBackToContacts(context);
+          }
+          return;
+        }
+        if (state is ContactDetailLoaded) {
+          final feedback = state.syncRetryFeedback;
+          if (feedback != null &&
+              feedback.revision != _lastSyncFeedbackRevision) {
+            _lastSyncFeedbackRevision = feedback.revision;
+            final messenger = ScaffoldMessenger.of(context);
+            messenger
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                SnackBar(
+                  content: Text(syncRetryOutcomeMessage(feedback.outcome)),
+                ),
+              );
+          }
         }
       },
       builder: (context, state) {
@@ -160,11 +181,15 @@ class _ContactDetailViewState extends State<_ContactDetailView> {
                         ContactDetailLoaded(
                           :final contact,
                           :final deleteFailure,
+                          :final syncStatus,
+                          :final isRetryingSync,
                         ) =>
                           _DetailLoadedContent(
                             contact: contact,
                             isWide: isWide,
                             deleteFailure: deleteFailure,
+                            syncStatus: syncStatus,
+                            isRetryingSync: isRetryingSync,
                           ),
                       },
                     ),
@@ -183,12 +208,16 @@ class _DetailLoadedContent extends StatelessWidget {
   const _DetailLoadedContent({
     required this.contact,
     required this.isWide,
+    required this.syncStatus,
+    required this.isRetryingSync,
     this.deleteFailure,
   });
 
   final Contact contact;
   final bool isWide;
   final Failure? deleteFailure;
+  final ContactSyncStatus syncStatus;
+  final bool isRetryingSync;
 
   @override
   Widget build(BuildContext context) {
@@ -235,6 +264,8 @@ class _DetailLoadedContent extends StatelessWidget {
           ),
         ),
         const SizedBox(height: AppSpacing.lg),
+        _ContactSyncStatusCard(status: syncStatus, isRetrying: isRetryingSync),
+        const SizedBox(height: AppSpacing.lg),
         Card(
           child: Column(
             children: [
@@ -256,6 +287,101 @@ class _DetailLoadedContent extends StatelessWidget {
         ),
       ],
     );
+  }
+}
+
+class _ContactSyncStatusCard extends StatelessWidget {
+  const _ContactSyncStatusCard({
+    required this.status,
+    required this.isRetrying,
+  });
+
+  final ContactSyncStatus status;
+  final bool isRetrying;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    final color = contactSyncColor(status);
+    final nextRetryAt = status.nextRetryAt;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: color.withAlpha(26),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(contactSyncIcon(status), size: 20, color: color),
+                ),
+                const SizedBox(width: AppSpacing.lg),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        contactSyncLabel(status),
+                        style: textTheme.titleMedium?.copyWith(color: color),
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        contactSyncStatusMessage(status),
+                        style: textTheme.bodyMedium?.copyWith(
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      if (status.isFailed && nextRetryAt != null) ...[
+                        const SizedBox(height: AppSpacing.xs),
+                        Text(
+                          'Next retry at ${_formatRetryTime(nextRetryAt)}.',
+                          style: textTheme.bodySmall?.copyWith(
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            if (status.isFailed) ...[
+              const SizedBox(height: AppSpacing.md),
+              Align(
+                alignment: Alignment.centerRight,
+                child: FilledButton.icon(
+                  onPressed: isRetrying
+                      ? null
+                      : () => context.read<ContactDetailCubit>().retrySync(),
+                  icon: isRetrying
+                      ? const SizedBox.square(
+                          dimension: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded),
+                  label: Text(isRetrying ? 'Retrying...' : 'Retry now'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatRetryTime(DateTime value) {
+    final local = value.toLocal();
+    String twoDigits(int number) => number.toString().padLeft(2, '0');
+    return '${twoDigits(local.hour)}:${twoDigits(local.minute)}:'
+        '${twoDigits(local.second)}';
   }
 }
 

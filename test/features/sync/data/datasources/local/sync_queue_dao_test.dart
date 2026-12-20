@@ -124,6 +124,36 @@ void main() {
     expect(pending.map((row) => row.id), ['op-1', 'op-2', 'op-4']);
   });
 
+  test('reads pending and failed operations in FIFO order', () async {
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-2',
+        status: 'failed',
+        createdAt: DateTime(2026, 1, 1, 10, 0, 2),
+        updatedAt: DateTime(2026, 1, 1, 10, 0, 2),
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-1',
+        status: 'pending',
+        createdAt: DateTime(2026, 1, 1, 10, 0, 1),
+        updatedAt: DateTime(2026, 1, 1, 10, 0, 1),
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-3',
+        status: 'pending',
+        createdAt: DateTime(2026, 1, 1, 10, 0, 3),
+        updatedAt: DateTime(2026, 1, 1, 10, 0, 3),
+      ),
+    );
+
+    final operations = await dao.getProcessableOperations();
+    expect(operations.map((row) => row.id), ['op-1', 'op-2', 'op-3']);
+  });
+
   test('orders operations with equal timestamps deterministically', () async {
     final sameTime = DateTime(2026, 1, 1, 12);
     for (final id in ['op-c', 'op-a', 'op-b']) {
@@ -213,6 +243,391 @@ void main() {
 
   test('returns false when deleting a missing operation id', () async {
     expect(await dao.deleteOperationById('missing-id'), isFalse);
+  });
+
+  test(
+    'deletes an operation only when its sent version is unchanged',
+    () async {
+      final updatedAt = DateTime(2026, 1, 1, 10);
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-1',
+          operationType: 'update',
+          payload: '{"id":1,"firstName":"Ada"}',
+          createdAt: updatedAt,
+          updatedAt: updatedAt,
+        ),
+      );
+
+      await dao.replaceOperationPayload(
+        'op-1',
+        payload: '{"id":1,"firstName":"Grace"}',
+        updatedAt: updatedAt,
+      );
+
+      expect(
+        await dao.deleteOperationIfUnchanged(
+          id: 'op-1',
+          operationType: 'update',
+          payload: '{"id":1,"firstName":"Ada"}',
+          updatedAt: updatedAt,
+        ),
+        isFalse,
+      );
+      final retained = await dao.getOperationById('op-1');
+      expect(retained, isNotNull);
+      expect(retained!.payload, '{"id":1,"firstName":"Grace"}');
+
+      expect(
+        await dao.deleteOperationIfUnchanged(
+          id: 'op-1',
+          operationType: 'update',
+          payload: '{"id":1,"firstName":"Grace"}',
+          updatedAt: updatedAt,
+        ),
+        isTrue,
+      );
+      expect(await dao.getOperationById('op-1'), isNull);
+    },
+  );
+
+  test('converts a retained create operation to an update', () async {
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-1',
+        contactId: 'local-1',
+        operationType: 'create',
+        payload: '{"firstName":"Grace"}',
+      ),
+    );
+    final updatedAt = DateTime(2026, 1, 2, 10);
+
+    final converted = await dao.convertCreateOperationToUpdate(
+      'op-1',
+      payload: '{"id":7,"firstName":"Grace"}',
+      updatedAt: updatedAt,
+    );
+
+    expect(converted, isTrue);
+    final stored = await dao.getOperationById('op-1');
+    expect(stored, isNotNull);
+    expect(stored!.operationType, 'update');
+    expect(stored.status, 'pending');
+    expect(stored.payload, '{"id":7,"firstName":"Grace"}');
+    expect(stored.updatedAt, updatedAt);
+    expect(
+      await dao.convertCreateOperationToUpdate(
+        'op-1',
+        payload: '{"id":7,"firstName":"Grace"}',
+        updatedAt: updatedAt,
+      ),
+      isFalse,
+    );
+  });
+
+  test('excludes failed operations until their retry deadline', () async {
+    final now = DateTime(2026, 2, 1, 12);
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-pending',
+        contactId: 'contact-1',
+        createdAt: DateTime(2026, 2, 1, 11, 0, 1),
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-due',
+        contactId: 'contact-2',
+        status: 'failed',
+        attempts: 1,
+        nextRetryAt: now,
+        createdAt: DateTime(2026, 2, 1, 11, 0, 2),
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-future',
+        contactId: 'contact-3',
+        status: 'failed',
+        attempts: 1,
+        nextRetryAt: now.add(const Duration(seconds: 30)),
+        createdAt: DateTime(2026, 2, 1, 11, 0, 3),
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-overdue',
+        contactId: 'contact-4',
+        status: 'failed',
+        attempts: 2,
+        nextRetryAt: now.subtract(const Duration(minutes: 1)),
+        createdAt: DateTime(2026, 2, 1, 11, 0, 4),
+      ),
+    );
+
+    final operations = await dao.getProcessableOperations(now: now);
+
+    expect(operations.map((row) => row.id), [
+      'op-pending',
+      'op-due',
+      'op-overdue',
+    ]);
+  });
+
+  test(
+    'treats failed operations without a retry deadline as due now',
+    () async {
+      final now = DateTime(2026, 2, 1, 12);
+      await dao.insertOperation(
+        buildOperation(id: 'op-failed', status: 'failed', attempts: 2),
+      );
+
+      final operations = await dao.getProcessableOperations(now: now);
+
+      expect(operations.map((row) => row.id), ['op-failed']);
+    },
+  );
+
+  test(
+    'blocks later same-contact operations behind a failed future retry',
+    () async {
+      final now = DateTime(2026, 2, 1, 12);
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-failed',
+          contactId: 'contact-1',
+          operationType: 'update',
+          status: 'failed',
+          attempts: 1,
+          nextRetryAt: now.add(const Duration(seconds: 30)),
+          createdAt: DateTime(2026, 2, 1, 11, 0, 1),
+        ),
+      );
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-pending',
+          contactId: 'contact-1',
+          operationType: 'delete',
+          createdAt: DateTime(2026, 2, 1, 11, 0, 2),
+        ),
+      );
+
+      final operations = await dao.getProcessableOperations(now: now);
+
+      expect(operations, isEmpty);
+    },
+  );
+
+  test(
+    'processes a failed same-contact operation before later pending work when due',
+    () async {
+      final now = DateTime(2026, 2, 1, 12);
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-failed',
+          contactId: 'contact-1',
+          operationType: 'update',
+          status: 'failed',
+          attempts: 1,
+          nextRetryAt: now,
+          createdAt: DateTime(2026, 2, 1, 11, 0, 1),
+        ),
+      );
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-pending',
+          contactId: 'contact-1',
+          operationType: 'delete',
+          createdAt: DateTime(2026, 2, 1, 11, 0, 2),
+        ),
+      );
+
+      final beforeDeadline = await dao.getProcessableOperations(
+        now: now.subtract(const Duration(seconds: 1)),
+      );
+      expect(beforeDeadline, isEmpty);
+
+      final atDeadline = await dao.getProcessableOperations(now: now);
+      expect(atDeadline.map((row) => row.id), ['op-failed', 'op-pending']);
+    },
+  );
+
+  test(
+    'allows unrelated contacts to proceed while one contact is blocked',
+    () async {
+      final now = DateTime(2026, 2, 1, 12);
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-failed',
+          contactId: 'contact-1',
+          status: 'failed',
+          attempts: 1,
+          nextRetryAt: now.add(const Duration(seconds: 30)),
+          createdAt: DateTime(2026, 2, 1, 11, 0, 1),
+        ),
+      );
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-blocked-pending',
+          contactId: 'contact-1',
+          createdAt: DateTime(2026, 2, 1, 11, 0, 2),
+        ),
+      );
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-contact-2',
+          contactId: 'contact-2',
+          createdAt: DateTime(2026, 2, 1, 11, 0, 3),
+        ),
+      );
+      await dao.insertOperation(
+        buildOperation(
+          id: 'op-contact-3',
+          contactId: 'contact-3',
+          createdAt: DateTime(2026, 2, 1, 11, 0, 4),
+        ),
+      );
+
+      final operations = await dao.getProcessableOperations(now: now);
+
+      expect(operations.map((row) => row.id), ['op-contact-2', 'op-contact-3']);
+    },
+  );
+
+  test('returns the earliest persisted retry time', () async {
+    final now = DateTime(2026, 2, 1, 12);
+    expect(await dao.getNextRetryAt(now), isNull);
+
+    await dao.insertOperation(
+      buildOperation(id: 'op-pending', status: 'pending'),
+    );
+    expect(await dao.getNextRetryAt(now), isNull);
+
+    final earliest = now.add(const Duration(seconds: 30));
+    final later = now.add(const Duration(minutes: 2));
+    await dao.insertOperation(
+      buildOperation(id: 'op-later', status: 'failed', nextRetryAt: later),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-earliest',
+        status: 'failed',
+        nextRetryAt: earliest,
+      ),
+    );
+
+    expect(await dao.getNextRetryAt(now), earliest);
+  });
+
+  test('treats any failed operation without a deadline as due now', () async {
+    final now = DateTime(2026, 2, 1, 12);
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-future',
+        status: 'failed',
+        nextRetryAt: now.add(const Duration(minutes: 5)),
+      ),
+    );
+    await dao.insertOperation(buildOperation(id: 'op-due', status: 'failed'));
+
+    expect(await dao.getNextRetryAt(now), now);
+  });
+
+  test('returns a past retry deadline without clamping it', () async {
+    final now = DateTime(2026, 2, 1, 12);
+    final past = now.subtract(const Duration(minutes: 1));
+    await dao.insertOperation(
+      buildOperation(id: 'op-past', status: 'failed', nextRetryAt: past),
+    );
+
+    expect(await dao.getNextRetryAt(now), past);
+  });
+
+  test('makes only failed operations for a contact due', () async {
+    final failedAt = DateTime(2026, 2, 1, 12);
+    final updatedAt = DateTime(2026, 2, 1, 12, 5);
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-failed',
+        contactId: 'contact-1',
+        status: 'failed',
+        attempts: 3,
+        nextRetryAt: failedAt.add(const Duration(minutes: 4)),
+        lastError: 'Offline',
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-pending',
+        contactId: 'contact-1',
+        status: 'pending',
+        attempts: 0,
+      ),
+    );
+    await dao.insertOperation(
+      buildOperation(
+        id: 'op-other',
+        contactId: 'contact-2',
+        status: 'failed',
+        attempts: 2,
+        nextRetryAt: failedAt.add(const Duration(minutes: 2)),
+        lastError: 'Server error',
+      ),
+    );
+
+    final changed = await dao.makeFailedOperationsDueForContact(
+      'contact-1',
+      updatedAt: updatedAt,
+    );
+
+    expect(changed, isTrue);
+    final failed = await dao.getOperationById('op-failed');
+    expect(failed!.nextRetryAt, isNull);
+    expect(failed.updatedAt, updatedAt);
+    expect(failed.status, 'failed');
+    expect(failed.attempts, 3);
+    expect(failed.lastError, 'Offline');
+
+    final pending = await dao.getOperationById('op-pending');
+    expect(pending!.updatedAt, isNot(updatedAt));
+    final other = await dao.getOperationById('op-other');
+    expect(other!.nextRetryAt, failedAt.add(const Duration(minutes: 2)));
+  });
+
+  test('returns false when a contact has no failed operations', () async {
+    expect(
+      await dao.makeFailedOperationsDueForContact(
+        'missing',
+        updatedAt: DateTime(2026, 2, 1, 12),
+      ),
+      isFalse,
+    );
+  });
+
+  test('watches all operations and per-contact operations', () async {
+    final allEmissions = <List<String>>[];
+    final contactEmissions = <List<String>>[];
+    final allSubscription = dao.watchAllOperations().listen(
+      (rows) => allEmissions.add(rows.map((row) => row.id).toList()),
+    );
+    final contactSubscription = dao
+        .watchOperationsForContact('contact-1')
+        .listen(
+          (rows) => contactEmissions.add(rows.map((row) => row.id).toList()),
+        );
+    addTearDown(allSubscription.cancel);
+    addTearDown(contactSubscription.cancel);
+
+    await dao.insertOperation(
+      buildOperation(id: 'op-2', contactId: 'contact-2'),
+    );
+    await dao.insertOperation(
+      buildOperation(id: 'op-1', contactId: 'contact-1'),
+    );
+    await pumpEventQueue();
+
+    expect(allEmissions.last, ['op-1', 'op-2']);
+    expect(contactEmissions.last, ['op-1']);
   });
 
   test('counts only pending operations', () async {

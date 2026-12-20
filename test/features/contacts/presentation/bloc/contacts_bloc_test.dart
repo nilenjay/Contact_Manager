@@ -6,10 +6,13 @@ import 'package:mocktail/mocktail.dart';
 import 'package:contact_manager/core/errors/failures.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact_page.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_bloc.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_event.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_state.dart';
+import 'package:contact_manager/features/sync/domain/entities/sync_operation.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_retry_handler.dart';
 
 class MockContactsRepository extends Mock implements ContactsRepository {}
 
@@ -76,6 +79,9 @@ void main() {
     when(
       () => repository.watchContacts(),
     ).thenAnswer((_) => localStream.stream);
+    when(
+      () => repository.watchSyncStatuses(),
+    ).thenAnswer((_) => Stream<Map<String, ContactSyncStatus>>.empty());
     bloc = ContactsBloc(repository);
   });
 
@@ -1628,6 +1634,228 @@ void main() {
 
         expect(settled.searchQuery, 'ada');
         expect(settled.contacts.map((c) => c.id), ['remote_1', 'remote_99']);
+      },
+    );
+
+    test('propagates sync status stream changes into loaded state', () async {
+      final syncStream = StreamController<Map<String, ContactSyncStatus>>();
+      addTearDown(syncStream.close);
+      when(
+        () => repository.watchSyncStatuses(),
+      ).thenAnswer((_) => syncStream.stream);
+      final loaded = await loadInitialPage(
+        bloc: bloc,
+        repository: repository,
+        localStream: localStream,
+        contacts: contactsRange(start: 1, count: 2),
+      );
+      expect(loaded.syncStatuses, isEmpty);
+
+      final failedStatus = ContactSyncStatus(
+        state: ContactSyncState.failed,
+        operationType: SyncOperationType.update,
+        attempts: 2,
+        lastError: 'Server unavailable.',
+        nextRetryAt: DateTime(2026, 2, 1, 12, 2),
+      );
+      syncStream.add({'remote_1': failedStatus});
+      final failedState =
+          await waitForState(
+                bloc,
+                (state) =>
+                    state is ContactsLoaded &&
+                    state.syncStatuses.containsKey('remote_1'),
+              )
+              as ContactsLoaded;
+      expect(failedState.syncStatuses['remote_1'], failedStatus);
+
+      syncStream.add(const {});
+      final clearedState =
+          await waitForState(
+                bloc,
+                (state) =>
+                    state is ContactsLoaded && state.syncStatuses.isEmpty,
+              )
+              as ContactsLoaded;
+      expect(clearedState.syncStatuses, isEmpty);
+
+      syncStream.add({'remote_1': failedStatus});
+      await waitForState(
+        bloc,
+        (state) =>
+            state is ContactsLoaded &&
+            state.syncStatuses.containsKey('remote_1'),
+      );
+      syncStream.addError(StateError('status watcher failed'));
+      final erroredState =
+          await waitForState(
+                bloc,
+                (state) =>
+                    state is ContactsLoaded && state.syncStatuses.isEmpty,
+              )
+              as ContactsLoaded;
+      expect(erroredState.syncStatuses, isEmpty);
+    });
+
+    test('closing the bloc cancels the sync status subscription', () async {
+      var statusCancelled = false;
+      final syncStream = StreamController<Map<String, ContactSyncStatus>>(
+        onCancel: () => statusCancelled = true,
+      );
+      addTearDown(syncStream.close);
+      when(
+        () => repository.watchSyncStatuses(),
+      ).thenAnswer((_) => syncStream.stream);
+      await loadInitialPage(
+        bloc: bloc,
+        repository: repository,
+        localStream: localStream,
+        contacts: contactsRange(start: 1, count: 1),
+      );
+      expect(syncStream.hasListener, isTrue);
+
+      await bloc.close();
+
+      expect(statusCancelled, isTrue);
+      expect(syncStream.hasListener, isFalse);
+    });
+
+    test(
+      'manual sync retry exposes in-flight state and revisioned feedback',
+      () async {
+        final retryCompleter = Completer<SyncRetryOutcome>();
+        when(
+          () => repository.retrySyncForContact('remote_1'),
+        ).thenAnswer((_) => retryCompleter.future);
+        await loadInitialPage(
+          bloc: bloc,
+          repository: repository,
+          localStream: localStream,
+          contacts: contactsRange(start: 1, count: 2),
+        );
+
+        bloc.add(const ContactsSyncRetryRequested('remote_1'));
+        final retrying =
+            await waitForState(
+                  bloc,
+                  (state) =>
+                      state is ContactsLoaded &&
+                      state.retryingContactIds.contains('remote_1'),
+                )
+                as ContactsLoaded;
+        expect(retrying.retryingContactIds, {'remote_1'});
+        expect(retrying.syncRetryFeedback, isNull);
+
+        bloc.add(const ContactsSyncRetryRequested('remote_1'));
+        bloc.add(const ContactsSyncRetryRequested('  remote_1  '));
+        await pumpEventQueue();
+        verify(() => repository.retrySyncForContact('remote_1')).called(1);
+
+        retryCompleter.complete(SyncRetryOutcome.retried);
+        final completed =
+            await waitForState(
+                  bloc,
+                  (state) =>
+                      state is ContactsLoaded &&
+                      state.syncRetryFeedback?.revision == 1,
+                )
+                as ContactsLoaded;
+        expect(completed.retryingContactIds, isEmpty);
+        expect(completed.syncRetryFeedback?.contactId, 'remote_1');
+        expect(completed.syncRetryFeedback?.outcome, SyncRetryOutcome.retried);
+
+        when(
+          () => repository.retrySyncForContact('remote_1'),
+        ).thenAnswer((_) async => SyncRetryOutcome.offline);
+        bloc.add(const ContactsSyncRetryRequested('remote_1'));
+        final secondFeedback =
+            await waitForState(
+                  bloc,
+                  (state) =>
+                      state is ContactsLoaded &&
+                      state.syncRetryFeedback?.revision == 2,
+                )
+                as ContactsLoaded;
+        expect(secondFeedback.retryingContactIds, isEmpty);
+        expect(
+          secondFeedback.syncRetryFeedback?.outcome,
+          SyncRetryOutcome.offline,
+        );
+        verify(() => repository.retrySyncForContact('remote_1')).called(1);
+      },
+    );
+
+    test(
+      'manual sync retry maps repository errors to unavailable feedback',
+      () async {
+        when(
+          () => repository.retrySyncForContact('remote_1'),
+        ).thenAnswer((_) async => throw Exception('storage failure'));
+        await loadInitialPage(
+          bloc: bloc,
+          repository: repository,
+          localStream: localStream,
+          contacts: contactsRange(start: 1, count: 1),
+        );
+
+        bloc.add(const ContactsSyncRetryRequested('remote_1'));
+        final state =
+            await waitForState(
+                  bloc,
+                  (state) =>
+                      state is ContactsLoaded &&
+                      state.syncRetryFeedback != null,
+                )
+                as ContactsLoaded;
+
+        expect(state.retryingContactIds, isEmpty);
+        expect(state.syncRetryFeedback?.outcome, SyncRetryOutcome.unavailable);
+      },
+    );
+
+    test('manual sync retry ignores blank contact ids', () async {
+      await loadInitialPage(
+        bloc: bloc,
+        repository: repository,
+        localStream: localStream,
+        contacts: contactsRange(start: 1, count: 1),
+      );
+
+      bloc.add(const ContactsSyncRetryRequested('   '));
+      await pumpEventQueue();
+
+      verifyNever(() => repository.retrySyncForContact(any()));
+      final state = bloc.state as ContactsLoaded;
+      expect(state.retryingContactIds, isEmpty);
+      expect(state.syncRetryFeedback, isNull);
+    });
+
+    test(
+      'closing the bloc while a retry is in flight does not crash',
+      () async {
+        final retryCompleter = Completer<SyncRetryOutcome>();
+        when(
+          () => repository.retrySyncForContact('remote_1'),
+        ).thenAnswer((_) => retryCompleter.future);
+        await loadInitialPage(
+          bloc: bloc,
+          repository: repository,
+          localStream: localStream,
+          contacts: contactsRange(start: 1, count: 1),
+        );
+        bloc.add(const ContactsSyncRetryRequested('remote_1'));
+        await waitForState(
+          bloc,
+          (state) =>
+              state is ContactsLoaded &&
+              state.retryingContactIds.contains('remote_1'),
+        );
+
+        await bloc.close();
+        retryCompleter.complete(SyncRetryOutcome.retried);
+        await pumpEventQueue();
+
+        expect(bloc.isClosed, isTrue);
       },
     );
   });

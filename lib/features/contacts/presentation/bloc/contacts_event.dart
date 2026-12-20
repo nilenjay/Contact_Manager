@@ -18,6 +18,16 @@ final class ContactsRetryRequested extends ContactsEvent {
   const ContactsRetryRequested();
 }
 
+final class ContactsSyncRetryRequested extends ContactsEvent {
+  const ContactsSyncRetryRequested(this.contactId);
+
+  final String contactId;
+}
+
+final class ContactsSyncStatusesChanged extends ContactsEvent {
+  const ContactsSyncStatusesChanged();
+}
+
 final class ContactsSearchQueryChanged extends ContactsEvent {
   const ContactsSearchQueryChanged(this.query);
 

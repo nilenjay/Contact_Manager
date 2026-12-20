@@ -9,7 +9,10 @@ import 'package:contact_manager/core/router/app_router.dart';
 import 'package:contact_manager/core/router/app_routes.dart';
 import 'package:contact_manager/core/theme/app_theme.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/presentation/pages/contact_detail_page.dart';
+import 'package:contact_manager/features/sync/domain/entities/sync_operation.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_retry_handler.dart';
 
 import '../../../../helpers/fake_contacts_repository.dart';
 
@@ -399,6 +402,119 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Your contacts'), findsOneWidget);
+    });
+  });
+
+  group('sync status and retry', () {
+    const ada = Contact(
+      id: 'remote_1',
+      remoteId: 1,
+      firstName: 'Ada',
+      lastName: 'Lovelace',
+    );
+
+    testWidgets('renders synced status by default', (tester) async {
+      final repository = FakeContactsRepository(contacts: const [ada]);
+
+      await _pumpDetailPage(
+        tester,
+        contactId: 'remote_1',
+        repository: repository,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Synced'), findsOneWidget);
+      expect(find.text('This contact is up to date.'), findsOneWidget);
+      expect(find.text('Retry now'), findsNothing);
+    });
+
+    testWidgets(
+      'failed status shows a friendly message and retry feedback without raw errors',
+      (tester) async {
+        const rawError =
+            'DioException [connection error]: SocketException: Failed host lookup';
+        final repository = FakeContactsRepository(contacts: const [ada]);
+        repository.setContactSyncStatus(
+          'remote_1',
+          ContactSyncStatus(
+            state: ContactSyncState.failed,
+            operationType: SyncOperationType.update,
+            attempts: 2,
+            lastError: rawError,
+            nextRetryAt: DateTime(2026, 2, 1, 12, 2, 3),
+          ),
+        );
+        repository.retrySyncOutcome = SyncRetryOutcome.offline;
+
+        await _pumpDetailPage(
+          tester,
+          contactId: 'remote_1',
+          repository: repository,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Sync failed'), findsOneWidget);
+        expect(find.text('Sync failed — tap to retry'), findsOneWidget);
+        expect(find.text(rawError), findsNothing);
+        expect(find.textContaining('DioException'), findsNothing);
+        expect(find.textContaining('SocketException'), findsNothing);
+        expect(find.text('Next retry at 12:02:03.'), findsOneWidget);
+        expect(find.text('Retry now'), findsOneWidget);
+
+        await tester.tap(find.text('Retry now'));
+        await tester.pumpAndSettle();
+
+        expect(repository.retrySyncCalls, ['remote_1']);
+        expect(
+          find.text("You're offline. Connect to retry syncing."),
+          findsOneWidget,
+        );
+        expect(find.text('Sync failed'), findsOneWidget);
+        expect(find.text('Retry now'), findsOneWidget);
+      },
+    );
+
+    testWidgets('in-flight retry disables the button and updates on success', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      final repository = FakeContactsRepository(contacts: const [ada]);
+      repository.setContactSyncStatus(
+        'remote_1',
+        const ContactSyncStatus(
+          state: ContactSyncState.failed,
+          operationType: SyncOperationType.update,
+          lastError: 'Server unavailable.',
+        ),
+      );
+      repository
+        ..retrySyncGate = gate
+        ..retrySyncOutcome = SyncRetryOutcome.retried;
+
+      await _pumpDetailPage(
+        tester,
+        contactId: 'remote_1',
+        repository: repository,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Retry now'));
+      await tester.pump();
+
+      expect(find.text('Retrying...'), findsOneWidget);
+      expect(find.text('Retry now'), findsNothing);
+      final retryingButton = tester.widget<FilledButton>(
+        find.widgetWithText(FilledButton, 'Retrying...'),
+      );
+      expect(retryingButton.onPressed, isNull);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(repository.retrySyncCalls, ['remote_1']);
+      expect(find.text('Sync retry attempted.'), findsOneWidget);
+      expect(find.text('Synced'), findsOneWidget);
+      expect(find.text('This contact is up to date.'), findsOneWidget);
+      expect(find.text('Retrying...'), findsNothing);
     });
   });
 }

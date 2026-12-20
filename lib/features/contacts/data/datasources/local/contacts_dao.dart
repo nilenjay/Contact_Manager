@@ -40,11 +40,22 @@ class ContactsDao extends DatabaseAccessor<AppDatabase>
     return rowsAffected > 0;
   }
 
-  Future<void> upsertContacts(List<ContactsCompanion> contactsToSave) async {
+  Future<bool> assignRemoteIdIfAbsent(String id, int remoteId) async {
+    final rowsAffected =
+        await (update(contacts)
+              ..where((table) => table.id.equals(id) & table.remoteId.isNull()))
+            .write(ContactsCompanion(remoteId: Value(remoteId)));
+    return rowsAffected > 0;
+  }
+
+  Future<void> upsertContacts(
+    List<ContactsCompanion> contactsToSave, {
+    Set<String> protectedContactIds = const {},
+  }) async {
     if (contactsToSave.isEmpty) return;
 
     for (final contact in contactsToSave) {
-      await _upsertContact(contact);
+      await _upsertContact(contact, protectedContactIds: protectedContactIds);
     }
   }
 
@@ -123,7 +134,10 @@ class ContactsDao extends DatabaseAccessor<AppDatabase>
     return query;
   }
 
-  Future<String> _upsertContact(ContactsCompanion contact) async {
+  Future<String> _upsertContact(
+    ContactsCompanion contact, {
+    Set<String> protectedContactIds = const {},
+  }) async {
     final remoteId = contact.remoteId.present ? contact.remoteId.value : null;
 
     if (remoteId != null) {
@@ -132,6 +146,8 @@ class ContactsDao extends DatabaseAccessor<AppDatabase>
       )..where((table) => table.remoteId.equals(remoteId))).getSingleOrNull();
 
       if (existing != null) {
+        if (protectedContactIds.contains(existing.id)) return existing.id;
+
         final updatedAt = contact.updatedAt.present
             ? contact.updatedAt
             : Value(DateTime.now());
@@ -147,6 +163,10 @@ class ContactsDao extends DatabaseAccessor<AppDatabase>
         );
         return existing.id;
       }
+    }
+
+    if (contact.id.present && protectedContactIds.contains(contact.id.value)) {
+      return contact.id.value;
     }
 
     await into(contacts).insertOnConflictUpdate(contact);

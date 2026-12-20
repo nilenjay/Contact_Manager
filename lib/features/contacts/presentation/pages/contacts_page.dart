@@ -8,11 +8,13 @@ import 'package:contact_manager/core/theme/app_colors.dart';
 import 'package:contact_manager/core/theme/app_spacing.dart';
 import 'package:contact_manager/core/widgets/app_empty_state.dart';
 import 'package:contact_manager/features/contacts/domain/entities/contact.dart';
+import 'package:contact_manager/features/contacts/domain/entities/contact_sync_status.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_bloc.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_event.dart';
 import 'package:contact_manager/features/contacts/presentation/bloc/contacts_state.dart';
 import 'package:contact_manager/features/contacts/presentation/widgets/contact_avatar.dart';
+import 'package:contact_manager/features/contacts/presentation/widgets/contact_sync_indicator.dart';
 
 class ContactsPage extends StatelessWidget {
   const ContactsPage({super.key, required this.repository});
@@ -58,11 +60,24 @@ class _ContactsViewState extends State<_ContactsView> {
 
     return BlocConsumer<ContactsBloc, ContactsState>(
       listenWhen: (previous, current) =>
-          previous.searchQuery != current.searchQuery,
+          previous.searchQuery != current.searchQuery ||
+          previous.syncRetryFeedback?.revision !=
+              current.syncRetryFeedback?.revision,
       listener: (context, state) {
         if (state.searchQuery.isEmpty &&
             _searchController.text.trim().isNotEmpty) {
           _searchController.clear();
+        }
+        final feedback = state.syncRetryFeedback;
+        if (feedback != null) {
+          final messenger = ScaffoldMessenger.of(context);
+          messenger
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: Text(syncRetryOutcomeMessage(feedback.outcome)),
+              ),
+            );
         }
       },
       builder: (context, state) {
@@ -322,6 +337,8 @@ class _ContactsViewState extends State<_ContactsView> {
         :final hasMore,
         :final isLoadingMore,
         :final loadMoreFailure,
+        :final syncStatuses,
+        :final retryingContactIds,
       ):
         final footerTopSpacing = isLoadingMore
             ? AppSpacing.xl
@@ -334,10 +351,20 @@ class _ContactsViewState extends State<_ContactsView> {
             padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
             sliver: SliverList.builder(
               itemCount: contacts.length,
-              itemBuilder: (context, index) => _ContactListItem(
-                contact: contacts[index],
-                hasBottomSpacing: index < contacts.length - 1,
-              ),
+              itemBuilder: (context, index) {
+                final contact = contacts[index];
+                return _ContactListItem(
+                  contact: contact,
+                  hasBottomSpacing: index < contacts.length - 1,
+                  syncStatus:
+                      syncStatuses[contact.id] ??
+                      const ContactSyncStatus.synced(),
+                  isRetryingSync: retryingContactIds.contains(contact.id),
+                  onRetrySync: () => context.read<ContactsBloc>().add(
+                    ContactsSyncRetryRequested(contact.id),
+                  ),
+                );
+              },
             ),
           ),
           SliverPadding(
@@ -607,10 +634,16 @@ class _ContactListItem extends StatelessWidget {
   const _ContactListItem({
     required this.contact,
     required this.hasBottomSpacing,
+    required this.syncStatus,
+    required this.isRetryingSync,
+    required this.onRetrySync,
   });
 
   final Contact contact;
   final bool hasBottomSpacing;
+  final ContactSyncStatus syncStatus;
+  final bool isRetryingSync;
+  final VoidCallback onRetrySync;
 
   @override
   Widget build(BuildContext context) {
@@ -621,7 +654,12 @@ class _ContactListItem extends StatelessWidget {
           constraints: const BoxConstraints(
             maxWidth: ContactsPage._maxContentWidth,
           ),
-          child: _ContactCard(contact: contact),
+          child: _ContactCard(
+            contact: contact,
+            syncStatus: syncStatus,
+            isRetryingSync: isRetryingSync,
+            onRetrySync: onRetrySync,
+          ),
         ),
       ),
     );
@@ -692,9 +730,17 @@ class _PaginationFooter extends StatelessWidget {
 }
 
 class _ContactCard extends StatelessWidget {
-  const _ContactCard({required this.contact});
+  const _ContactCard({
+    required this.contact,
+    required this.syncStatus,
+    required this.isRetryingSync,
+    required this.onRetrySync,
+  });
 
   final Contact contact;
+  final ContactSyncStatus syncStatus;
+  final bool isRetryingSync;
+  final VoidCallback onRetrySync;
 
   @override
   Widget build(BuildContext context) {
@@ -717,9 +763,21 @@ class _ContactCard extends StatelessWidget {
         onTap: () => context.push(AppRoutes.contactDetailLocation(contact.id)),
         leading: ContactAvatar(contact: contact),
         title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: details.isEmpty
-            ? null
-            : Text(details, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (details.isNotEmpty) ...[
+              Text(details, maxLines: 1, overflow: TextOverflow.ellipsis),
+              const SizedBox(height: AppSpacing.xs),
+            ],
+            ContactSyncBadge(
+              status: syncStatus,
+              isRetrying: isRetryingSync,
+              onRetry: onRetrySync,
+            ),
+          ],
+        ),
         trailing: const Icon(
           Icons.chevron_right_rounded,
           color: AppColors.textSecondary,

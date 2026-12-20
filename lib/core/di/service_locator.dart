@@ -11,6 +11,13 @@ import 'package:contact_manager/features/contacts/data/datasources/remote/contac
 import 'package:contact_manager/features/contacts/data/repositories/contacts_repository_impl.dart';
 import 'package:contact_manager/features/contacts/domain/repositories/contacts_repository.dart';
 import 'package:contact_manager/features/sync/data/datasources/local/sync_queue_dao.dart';
+import 'package:contact_manager/features/sync/data/datasources/remote/sync_remote_data_source.dart';
+import 'package:contact_manager/features/sync/data/services/connectivity_plus_monitor.dart';
+import 'package:contact_manager/features/sync/data/services/sync_worker_impl.dart';
+import 'package:contact_manager/features/sync/domain/services/connectivity_monitor.dart';
+import 'package:contact_manager/features/sync/domain/services/retry_backoff_policy.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_coordinator.dart';
+import 'package:contact_manager/features/sync/domain/services/sync_worker.dart';
 
 final GetIt getIt = GetIt.instance;
 
@@ -19,6 +26,7 @@ Future<void> configureDependencies() async {
   _registerNetwork();
   _registerDatabase();
   _registerContacts();
+  _registerSync();
   _registerRouting();
 }
 
@@ -47,7 +55,35 @@ void _registerContacts() {
     () => ContactsRepositoryImpl(
       getIt<ContactsRemoteDataSource>(),
       getIt<ContactsLocalDataSource>(),
+      syncRetryHandler: getIt<SyncCoordinator>(),
+      onLocalMutation: () => getIt<SyncCoordinator>().notifyQueueChanged(),
     ),
+  );
+}
+
+void _registerSync() {
+  getIt.registerLazySingleton<SyncRemoteDataSource>(
+    () => SyncRemoteDataSource(getIt<Dio>()),
+  );
+  getIt.registerLazySingleton<ConnectivityMonitor>(ConnectivityPlusMonitor.new);
+  getIt.registerLazySingleton<RetryBackoffPolicy>(
+    () => const RetryBackoffPolicy(),
+  );
+  getIt.registerLazySingleton<SyncWorker>(
+    () => SyncWorkerImpl(
+      getIt<SyncQueueDao>(),
+      getIt<ContactsDao>(),
+      getIt<SyncRemoteDataSource>(),
+      retryPolicy: getIt<RetryBackoffPolicy>(),
+    ),
+  );
+  getIt.registerLazySingleton<SyncCoordinator>(
+    () => SyncCoordinator(
+      getIt<ConnectivityMonitor>(),
+      getIt<SyncWorker>(),
+      retryQueue: getIt<SyncQueueDao>(),
+    ),
+    dispose: (coordinator) => coordinator.dispose(),
   );
 }
 
