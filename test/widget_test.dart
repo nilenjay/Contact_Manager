@@ -5,9 +5,13 @@ import 'package:contact_manager/app.dart';
 import 'package:contact_manager/core/router/app_router.dart';
 import 'package:contact_manager/core/theme/app_colors.dart';
 
+import 'helpers/fake_contacts_repository.dart';
+
 void main() {
   testWidgets('renders the contacts placeholder screen', (tester) async {
-    final router = createRouter();
+    final repository = FakeContactsRepository();
+    addTearDown(repository.dispose);
+    final router = createRouter(contactsRepository: () => repository);
     addTearDown(router.dispose);
 
     await tester.pumpWidget(App(router: router));
@@ -19,7 +23,9 @@ void main() {
   });
 
   testWidgets('uses the light theme palette', (tester) async {
-    final router = createRouter();
+    final repository = FakeContactsRepository();
+    addTearDown(repository.dispose);
+    final router = createRouter(contactsRepository: () => repository);
     addTearDown(router.dispose);
 
     await tester.pumpWidget(App(router: router));
@@ -43,7 +49,9 @@ void main() {
 
     for (final size in const [Size(390, 844), Size(1440, 900)]) {
       tester.view.physicalSize = size;
-      final router = createRouter();
+      final repository = FakeContactsRepository();
+      addTearDown(repository.dispose);
+      final router = createRouter(contactsRepository: () => repository);
       addTearDown(router.dispose);
 
       await tester.pumpWidget(App(router: router));

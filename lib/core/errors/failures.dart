@@ -1,7 +1,8 @@
 sealed class Failure {
-  const Failure(this.message);
+  const Failure(this.message, {this.cause});
 
   final String message;
+  final Object? cause;
 }
 
 final class NetworkFailure extends Failure {
@@ -13,7 +14,10 @@ final class ServerFailure extends Failure {
 }
 
 final class CacheFailure extends Failure {
-  const CacheFailure([super.message = 'Local data could not be accessed.']);
+  const CacheFailure([
+    super.message = 'Local data could not be accessed.',
+    Object? cause,
+  ]) : super(cause: cause);
 }
 
 final class UnknownFailure extends Failure {
